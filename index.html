@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>店戻しの照合</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#0b2e59">
+<style>
+:root{--bg:#eef4fb;--card:#fff;--ink:#14223a;--sub:#5a6b82;--line:#c9d8ea;--blue:#0b2e59;--ok:#1f8a4c;--ng:#c62828;--warn:#b7791f}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hiragino Sans","Noto Sans JP",system-ui,sans-serif}
+.wrap{max-width:560px;margin:0 auto;padding:12px 12px 40px}
+h1{font-size:20px;margin:2px 0 8px;color:var(--blue)}
+.verdict{border-radius:12px;padding:14px;margin-bottom:10px;font-size:20px;font-weight:700;line-height:1.35;color:#fff;background:var(--sub)}
+.verdict small{display:block;font-size:14px;font-weight:400;margin-top:4px}
+.verdict.ok{background:var(--ok)}.verdict.ng{background:var(--ng)}.verdict.warn{background:var(--warn)}.verdict.done{background:var(--blue)}
+.verdict.flash{animation:fl .35s}@keyframes fl{from{transform:scale(1.03)}to{transform:none}}
+.cam{position:relative;border-radius:12px;overflow:hidden;background:#000;aspect-ratio:4/3;margin-bottom:10px}
+.cam video{width:100%;height:100%;object-fit:cover;display:block}
+.cam .aim{position:absolute;inset:18% 22%;border:3px solid rgba(255,255,255,.85);border-radius:10px;pointer-events:none}
+.cam .msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#fff;text-align:center;padding:16px}
+.cam .msg[hidden]{display:none}
+.btn{display:flex;align-items:center;justify-content:center;width:100%;min-height:60px;border:0;border-radius:12px;background:var(--blue);color:#fff;font:700 18px/1.2 inherit;margin-bottom:10px}
+.btn.sub{background:transparent;color:var(--blue);border:2px solid var(--blue);min-height:46px;font-size:15px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:10px}
+.sheet b{color:var(--blue)}
+.man{display:flex;gap:8px}.man input{flex:1;font-size:16px;padding:10px;border:1px solid var(--line);border-radius:8px}
+.man button{min-width:72px;border:0;border-radius:8px;background:var(--blue);color:#fff;font:700 15px inherit}
+.count{font-size:15px;margin:0 0 6px}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;gap:10px;align-items:center;padding:9px 0;border-bottom:1px solid var(--line)}
+li:last-child{border-bottom:0}
+.mk{flex:none;width:24px;height:24px;border-radius:50%;border:2px solid var(--line)}
+li.got .mk{background:var(--ok);border-color:var(--ok)}
+.extra li .mk{background:var(--ng);border-color:var(--ng)}
+li .id{font-weight:700}li .nm{color:var(--sub);font-size:13px}
+.note{color:var(--sub);font-size:13px}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>店戻しの照合</h1>
+<div class="verdict" id="verdict">「カメラを開始」を押して、店戻しシートの右上のQRを映してください。</div>
+
+<div class="cam" id="camBox">
+  <video id="video" playsinline muted></video>
+  <div class="aim"></div>
+  <div class="msg" id="camMsg">カメラは止まっています</div>
+</div>
+<button class="btn" id="bCam">カメラを開始</button>
+
+<div class="card sheet" id="sheet" hidden></div>
+<button class="btn sub" id="bReset" hidden>このシートを終えて、次のシートにする</button>
+
+<div class="card" id="manBox" hidden>
+  <div class="note" style="margin-bottom:6px">QRが読めないときは、管理番号を打って確かめられます。</div>
+  <form class="man" id="man"><input id="manIn" placeholder="管理番号" autocapitalize="characters" autocomplete="off"><button>確かめる</button></form>
+</div>
+
+<div class="card" id="listBox" hidden><p class="count" id="count"></p><ul id="list"></ul></div>
+<div class="card extra" id="extraBox" hidden><p class="count">対象にない商品（箱に入れない）</p><ul id="extra"></ul></div>
+
+<p class="note">このページは何も送信しません。対象の一覧はシートのQRから読み、このスマホの中だけに覚えます。<br>QRの読み取りに jsQR（Apache License 2.0）を使っています。</p>
+</div>
+
+<script src="jsQR.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const KEY = "tmd1-last";
+let S = null, stream = null, actx = null, last = { t: "", at: 0 }, busy = false;
+const cv = document.createElement("canvas"), cx = cv.getContext("2d", { willReadFrequently: true });
+function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
+function load() { try { return JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) { return null; } }
+const now = () => new Date().toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
+
+function verdict(kind, text, small) {
+  const v = $("verdict");
+  v.className = "verdict " + (kind || "");
+  v.innerHTML = esc(text) + (small ? `<small>${esc(small)}</small>` : "");
+  void v.offsetWidth; v.classList.add("flash");
+}
+function beep(ok) {
+  try {
+    if (!actx) return;
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.value = ok ? 1200 : 300; o.connect(g); g.connect(actx.destination); g.gain.value = .2;
+    o.start(); o.stop(actx.currentTime + (ok ? .12 : .5));
+    if (navigator.vibrate) navigator.vibrate(ok ? 60 : [200, 80, 200]);
+  } catch (e) {}
+}
+function render() {
+  const has = !!S;
+  $("sheet").hidden = $("bReset").hidden = $("manBox").hidden = $("listBox").hidden = !has;
+  if (!has) { $("extraBox").hidden = true; return; }
+  const n = S.ids.length, g = S.ids.filter(i => S.got[i]).length;
+  $("sheet").innerHTML = `<b>${esc(S.store)}</b>　${esc(S.day)}　${esc(S.page)}ページ<br><span class="note">対象 ${n}件</span>`;
+  $("count").textContent = `読んだ ${g} / ${n}件` + (g < n ? `（残り ${n - g}件）` : "");
+  const rows = S.ids.map(i => ({ i, got: !!S.got[i] })).sort((a, b) => a.got - b.got);
+  $("list").innerHTML = rows.map(r => `<li class="${r.got ? "got" : ""}"><span class="mk"></span><div><div class="id">${esc(r.i)}</div><div class="nm">${r.got ? "読みました " + esc(S.got[r.i]) : "まだ読んでいません"}</div></div></li>`).join("");
+  $("extraBox").hidden = !S.extra.length;
+  $("extra").innerHTML = S.extra.map(e => `<li><span class="mk"></span><div><div class="id">${esc(e.code)}</div><div class="nm">${esc(e.t)}</div></div></li>`).join("");
+}
+
+function takeSheet(text) {
+  const p = String(text).trim().split("|");
+  if (p.length < 5) { verdict("ng", "シートのQRを読めませんでした", "もう一度映してください。"); beep(false); return; }
+  const ids = p[4].split(",").map(s => s.trim().toUpperCase()).filter(Boolean);
+  const same = S && S.store === p[1] && S.day === p[2] && S.page === p[3];
+  if (same) { verdict("warn", "このシートはもう読み込んでいます", "続けて商品のQRを映してください。"); return; }
+  if (S && S.ids.some(i => !S.got[i]) && !confirm("今のシートに読み残しがあります。次のシートに切り替えますか？")) return;
+  S = { store: p[1], day: p[2], page: p[3], ids, got: {}, extra: [] };
+  save(); render(); beep(true);
+  verdict("", `${S.store}の対象 ${ids.length}件を読み込みました`, "続けて、箱に入れる商品のQRを1点ずつ映してください。");
+}
+function takeItem(text) {
+  if (!S) { verdict("warn", "先に店戻しシートのQRを映してください", "シートの右上の「このページの対象」のQRです。"); beep(false); return; }
+  const raw = String(text).trim().toUpperCase();
+  const id = S.ids.find(i => raw === i) || S.ids.find(i => raw.includes(i));
+  if (!id) {
+    if (!S.extra.some(e => e.code === raw)) S.extra.push({ code: raw, t: now() + " に読んだ" });
+    save(); render(); beep(false);
+    verdict("ng", `対象にありません：${raw}`, "この商品は箱に入れないでください。");
+    return;
+  }
+  if (S.got[id]) { beep(false); verdict("warn", `もう読みました：${id}`, `${S.got[id]} に読んでいます。同じ商品を2回入れていないか確かめてください。`); return; }
+  S.got[id] = now(); save(); render(); beep(true);
+  const left = S.ids.filter(i => !S.got[i]).length;
+  if (left) verdict("ok", `OK：${id}`, `残り ${left}件`);
+  else verdict("done", "このページ完了", "シートの照合の欄に印を付けて、商品と一緒に送ってください。" + (S.extra.length ? `（対象にない商品を ${S.extra.length}件 読んでいます。箱に入っていないか確かめてください）` : ""));
+}
+function onCode(text) {
+  const t = String(text).trim();
+  if (!t) return;
+  // 同じQRを映し続けている間は1回だけ数える（一度カメラから外して1.5秒たてば、また数える）
+  const seenNow = Date.now(), cont = t === last.t && seenNow - last.at < 1500;
+  last = { t, at: seenNow };
+  if (cont) return;
+  if (t.startsWith("TMD1|")) takeSheet(t); else takeItem(t);
+}
+
+function tick() {
+  if (!stream) return;
+  const v = $("video");
+  if (!busy && v.readyState >= 2 && v.videoWidth) {
+    busy = true;
+    const k = Math.min(1, 720 / Math.max(v.videoWidth, v.videoHeight));
+    cv.width = Math.round(v.videoWidth * k); cv.height = Math.round(v.videoHeight * k);
+    cx.drawImage(v, 0, 0, cv.width, cv.height);
+    const d = cx.getImageData(0, 0, cv.width, cv.height);
+    const q = jsQR(d.data, cv.width, cv.height, { inversionAttempts: "dontInvert" });
+    if (q && q.data) onCode(q.data);
+    busy = false;
+  }
+  setTimeout(tick, 150);
+}
+async function startCam() {
+  try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch (e) {}
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; $("bCam").textContent = "カメラを開始"; $("camMsg").hidden = false; $("camMsg").textContent = "カメラは止まっています"; return; }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
+    const v = $("video"); v.srcObject = stream; await v.play();
+    $("camMsg").hidden = true; $("bCam").textContent = "カメラを止める";
+    if (!S) verdict("", "店戻しシートの右上のQRを映してください");
+    tick();
+  } catch (e) {
+    stream = null;
+    verdict("ng", "カメラを使えませんでした", "「カメラの使用を許可」してください。iPhoneは設定 → Safari → カメラ も確かめてください。");
+  }
+}
+$("bCam").addEventListener("click", startCam);
+$("bReset").addEventListener("click", () => {
+  if (S && S.ids.some(i => !S.got[i]) && !confirm("読み残しがあります。このシートを終えますか？")) return;
+  S = null; try { localStorage.removeItem(KEY); } catch (e) {}
+  render(); verdict("", "次の店戻しシートの右上のQRを映してください");
+});
+$("man").addEventListener("submit", ev => { ev.preventDefault(); const v = $("manIn").value; if (v.trim()) { takeItem(v); $("manIn").value = ""; } });
+document.addEventListener("visibilitychange", () => { if (document.hidden && stream) startCam(); });   // 画面を離れたらカメラを止める
+
+S = load(); render();
+if (S) verdict("", `${S.store}（${S.page}ページ）の続きです`, "「カメラを開始」を押して、商品のQRを映してください。");
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+</script>
+</body>
+</html>
