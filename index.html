@@ -71,7 +71,7 @@ li .id{font-weight:700}li .nm{color:var(--sub);font-size:13px}
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const KEY = "tmd1-last";
-let S = null, stream = null, actx = null, last = { t: "", at: 0 }, busy = false, flip = false;
+let S = null, stream = null, last = { t: "", at: 0 }, busy = false, flip = false;
 const cv = document.createElement("canvas"), cx = cv.getContext("2d", { willReadFrequently: true });
 function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
 function load() { try { return JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) { return null; } }
@@ -83,14 +83,44 @@ function verdict(kind, text, small) {
   v.innerHTML = esc(text) + (small ? `<small>${esc(small)}</small>` : "");
   void v.offsetWidth; v.classList.add("flash");
 }
-function beep(ok) {
-  try {
-    if (!actx) return;
-    const o = actx.createOscillator(), g = actx.createGain();
-    o.frequency.value = ok ? 1200 : 300; o.connect(g); g.connect(actx.destination); g.gain.value = .2;
-    o.start(); o.stop(actx.currentTime + (ok ? .12 : .5));
-    if (navigator.vibrate) navigator.vibrate(ok ? 60 : [200, 80, 200]);
-  } catch (e) {}
+// 音：OK＝ピッ（高い音1回）、だめ＝ブブッ（低い音2回）、完了＝ピロリン（上がる3音）
+// iPhoneはマナーモードだとブラウザで作った音が消えるので、音のファイル（WAV）を作って <audio> で鳴らす
+function wav(notes) {   // notes: [[周波数, 秒], ...]（周波数0は無音）
+  const rate = 22050, len = notes.reduce((a, n) => a + Math.round(n[1] * rate), 0);
+  const buf = new ArrayBuffer(44 + len * 2), v = new DataView(buf);
+  const w = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  w(0, "RIFF"); v.setUint32(4, 36 + len * 2, true); w(8, "WAVEfmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, "data"); v.setUint32(40, len * 2, true);
+  let o = 44;
+  for (const [f, sec] of notes) {
+    const n = Math.round(sec * rate);
+    for (let i = 0; i < n; i++) {
+      const env = Math.min(1, i / 200, (n - i) / 200);   // 音の頭と終わりをなめらかに（プツッと鳴らないように）
+      const x = f ? Math.sin(2 * Math.PI * f * i / rate) * 0.8 * env : 0;
+      v.setInt16(o, x * 32767, true); o += 2;
+    }
+  }
+  return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+}
+const SND = {};
+function soundsReady() {   // 「カメラを開始」を押したときに呼ぶ（iPhoneは、押したときでないと音を出せない）
+  try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) {}
+  if (!SND.ok) {
+    SND.ok = new Audio(wav([[1800, 0.12]]));
+    SND.ng = new Audio(wav([[330, 0.18], [0, 0.07], [330, 0.25]]));
+    SND.done = new Audio(wav([[1046, 0.12], [1318, 0.12], [1568, 0.25]]));
+  }
+  if (SND.unlocked) return;
+  SND.unlocked = true;
+  for (const a of [SND.ok, SND.ng, SND.done]) {   // 一度だけ、音を出さずに再生しておく（これで次から鳴らせる）
+    a.muted = true;
+    a.play().then(() => { if (!a._want) { a.pause(); a.currentTime = 0; } a.muted = false; }).catch(() => { a.muted = false; });
+  }
+}
+function beep(kind) {   // kind: true=OK / false=だめ / "done"=完了
+  const a = SND[kind === "done" ? "done" : kind ? "ok" : "ng"];
+  try { if (a) { a._want = true; a.muted = false; a.currentTime = 0; a.play().catch(() => {}); setTimeout(() => { a._want = false; }, 800); } } catch (e) {}
+  try { if (navigator.vibrate) navigator.vibrate(kind === true ? 60 : kind === "done" ? [80, 60, 80] : [200, 80, 200]); } catch (e) {}
 }
 function render() {
   const has = !!S;
@@ -146,8 +176,9 @@ function takeItem(text) {
     return;
   }
   if (S.got[id]) { beep(false); verdict("warn", `もう読みました：${id}`, `${S.got[id]} に読んでいます。同じ商品を2回入れていないか確かめてください。`); return; }
-  S.got[id] = now(); save(); render(); beep(true);
+  S.got[id] = now(); save(); render();
   const left = S.ids.filter(i => !S.got[i]).length;
+  beep(left ? true : "done");
   if (left) verdict("ok", `OK：${id}`, `残り ${left}件`);
   else verdict("done", S.page === "全" ? `${S.store} 完了` : "このページ完了", "シートに印を付けて、ストックスイッチで出庫してください。" + (S.extra.length ? `（対象にない商品を ${S.extra.length}件 読んでいます。箱に入っていないか確かめてください）` : ""));
 }
@@ -184,7 +215,7 @@ function tick() {
   setTimeout(tick, 150);
 }
 async function startCam() {
-  try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch (e) {}
+  soundsReady();
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; $("bCam").textContent = "カメラを開始"; $("camMsg").hidden = false; $("camMsg").textContent = "カメラは止まっています"; return; }
   try {
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false });
@@ -203,7 +234,7 @@ $("bReset").addEventListener("click", () => {
   S = null; try { localStorage.removeItem(KEY); } catch (e) {}
   render(); verdict("", "次の店舗の1ページ目のQRを映してください");
 });
-$("man").addEventListener("submit", ev => { ev.preventDefault(); const v = $("manIn").value; if (v.trim()) { takeItem(v); $("manIn").value = ""; } });
+$("man").addEventListener("submit", ev => { ev.preventDefault(); soundsReady(); const v = $("manIn").value; if (v.trim()) { takeItem(v); $("manIn").value = ""; } });
 document.addEventListener("visibilitychange", () => { if (document.hidden && stream) startCam(); });   // 画面を離れたらカメラを止める
 
 S = load(); render();
