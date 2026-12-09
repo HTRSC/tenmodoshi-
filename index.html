@@ -42,7 +42,7 @@ li .id{font-weight:700}li .nm{color:var(--sub);font-size:13px}
 <body>
 <div class="wrap">
 <h1>店戻しの照合</h1>
-<div class="verdict" id="verdict">「カメラを開始」を押して、店戻しシートの右上のQRを映してください。</div>
+<div class="verdict" id="verdict">「カメラを開始」を押して、店戻しシートの1ページ目のQRを映してください。</div>
 
 <div class="cam" id="camBox">
   <video id="video" playsinline muted></video>
@@ -52,7 +52,7 @@ li .id{font-weight:700}li .nm{color:var(--sub);font-size:13px}
 <button class="btn" id="bCam">カメラを開始</button>
 
 <div class="card sheet" id="sheet" hidden></div>
-<button class="btn sub" id="bReset" hidden>このシートを終えて、次のシートにする</button>
+<button class="btn sub" id="bReset" hidden>この店舗を終えて、次の店舗にする</button>
 
 <div class="card" id="manBox" hidden>
   <div class="note" style="margin-bottom:6px">QRが読めないときは、管理番号を打って確かめられます。</div>
@@ -71,7 +71,7 @@ li .id{font-weight:700}li .nm{color:var(--sub);font-size:13px}
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const KEY = "tmd1-last";
-let S = null, stream = null, actx = null, last = { t: "", at: 0 }, busy = false;
+let S = null, stream = null, actx = null, last = { t: "", at: 0 }, busy = false, flip = false;
 const cv = document.createElement("canvas"), cx = cv.getContext("2d", { willReadFrequently: true });
 function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
 function load() { try { return JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) { return null; } }
@@ -97,7 +97,7 @@ function render() {
   $("sheet").hidden = $("bReset").hidden = $("manBox").hidden = $("listBox").hidden = !has;
   if (!has) { $("extraBox").hidden = true; return; }
   const n = S.ids.length, g = S.ids.filter(i => S.got[i]).length;
-  $("sheet").innerHTML = `<b>${esc(S.store)}</b>　${esc(S.day)}　${esc(S.page)}ページ<br><span class="note">対象 ${n}件</span>`;
+  $("sheet").innerHTML = `<b>${esc(S.store)}</b>　${esc(S.day)}　${S.page === "全" ? "全ページ" : esc(S.page) + "ページ"}<br><span class="note">対象 ${n}件</span>`;
   $("count").textContent = `読んだ ${g} / ${n}件` + (g < n ? `（残り ${n - g}件）` : "");
   const rows = S.ids.map(i => ({ i, got: !!S.got[i] })).sort((a, b) => a.got - b.got);
   $("list").innerHTML = rows.map(r => `<li class="${r.got ? "got" : ""}"><span class="mk"></span><div><div class="id">${esc(r.i)}</div><div class="nm">${r.got ? "読みました " + esc(S.got[r.i]) : "まだ読んでいません"}</div></div></li>`).join("");
@@ -105,19 +105,38 @@ function render() {
   $("extra").innerHTML = S.extra.map(e => `<li><span class="mk"></span><div><div class="id">${esc(e.code)}</div><div class="nm">${esc(e.t)}</div></div></li>`).join("");
 }
 
+// TMD2 の管理番号の形：先頭部分:末尾3文字を続けたもの を + でつなぐ（例 2505WR:054094+2509WR:006）
+function unpack(body) {
+  const out = [];
+  for (const g of body.split("+")) {
+    const k = g.indexOf(":"); if (k < 0) continue;
+    const pre = g.slice(0, k), suf = g.slice(k + 1);
+    for (let i = 0; i + 3 <= suf.length; i += 3) out.push((pre + suf.slice(i, i + 3)).toUpperCase());
+  }
+  return out;
+}
 function takeSheet(text) {
-  const p = String(text).trim().split("|");
+  let p = String(text).trim().split("|");
+  if (/^TMD2\//.test(String(text).trim())) {   // TMD2/店舗(%XX)/作成日/件数/管理番号（英数字だけの形）
+    p = String(text).trim().split("/");
+    try { p[1] = decodeURIComponent(p[1]); } catch (e) {}
+  }
   if (p.length < 5) { verdict("ng", "シートのQRを読めませんでした", "もう一度映してください。"); beep(false); return; }
-  const ids = p[4].split(",").map(s => s.trim().toUpperCase()).filter(Boolean);
+  let ids;
+  if (p[0] === "TMD2") {   // 店舗ごとに1つのQR（その店舗の全部のページ分）
+    ids = unpack(p[4]);
+    if (String(ids.length) !== p[3]) { verdict("ng", "シートのQRを最後まで読めませんでした", "もう一度映してください。"); beep(false); return; }
+    p[3] = "全";
+  } else ids = p[4].split(",").map(s => s.trim().toUpperCase()).filter(Boolean);
   const same = S && S.store === p[1] && S.day === p[2] && S.page === p[3];
   if (same) { verdict("warn", "このシートはもう読み込んでいます", "続けて商品のQRを映してください。"); return; }
-  if (S && S.ids.some(i => !S.got[i]) && !confirm("今のシートに読み残しがあります。次のシートに切り替えますか？")) return;
+  if (S && S.ids.some(i => !S.got[i]) && !confirm("今の店舗に読み残しがあります。次の店舗に切り替えますか？")) return;
   S = { store: p[1], day: p[2], page: p[3], ids, got: {}, extra: [] };
   save(); render(); beep(true);
   verdict("", `${S.store}の対象 ${ids.length}件を読み込みました`, "続けて、箱に入れる商品のQRを1点ずつ映してください。");
 }
 function takeItem(text) {
-  if (!S) { verdict("warn", "先に店戻しシートのQRを映してください", "シートの右上の「このページの対象」のQRです。"); beep(false); return; }
+  if (!S) { verdict("warn", "先に店戻しシートのQRを映してください", "店舗ごとの1ページ目にあるQRです。"); beep(false); return; }
   const raw = String(text).trim().toUpperCase();
   const id = S.ids.find(i => raw === i) || S.ids.find(i => raw.includes(i));
   if (!id) {
@@ -130,7 +149,7 @@ function takeItem(text) {
   S.got[id] = now(); save(); render(); beep(true);
   const left = S.ids.filter(i => !S.got[i]).length;
   if (left) verdict("ok", `OK：${id}`, `残り ${left}件`);
-  else verdict("done", "このページ完了", "シートの照合の欄に印を付けて、商品と一緒に送ってください。" + (S.extra.length ? `（対象にない商品を ${S.extra.length}件 読んでいます。箱に入っていないか確かめてください）` : ""));
+  else verdict("done", S.page === "全" ? `${S.store} 完了` : "このページ完了", "シートに印を付けて、ストックスイッチで出庫してください。" + (S.extra.length ? `（対象にない商品を ${S.extra.length}件 読んでいます。箱に入っていないか確かめてください）` : ""));
 }
 function onCode(text) {
   const t = String(text).trim();
@@ -139,7 +158,7 @@ function onCode(text) {
   const seenNow = Date.now(), cont = t === last.t && seenNow - last.at < 1500;
   last = { t, at: seenNow };
   if (cont) return;
-  if (t.startsWith("TMD1|")) takeSheet(t); else takeItem(t);
+  if (/^TMD1\||^TMD2\//.test(t)) takeSheet(t); else takeItem(t);
 }
 
 function tick() {
@@ -147,9 +166,16 @@ function tick() {
   const v = $("video");
   if (!busy && v.readyState >= 2 && v.videoWidth) {
     busy = true;
-    const k = Math.min(1, 720 / Math.max(v.videoWidth, v.videoHeight));
-    cv.width = Math.round(v.videoWidth * k); cv.height = Math.round(v.videoHeight * k);
-    cx.drawImage(v, 0, 0, cv.width, cv.height);
+    flip = !flip;
+    if (flip) {   // 真ん中を、縮めずに切り出す（店舗ごとのQRは細かいので）
+      const side = Math.round(Math.min(v.videoWidth, v.videoHeight) * 0.85), k = Math.min(1, 1100 / side);
+      cv.width = cv.height = Math.round(side * k);
+      cx.drawImage(v, (v.videoWidth - side) / 2, (v.videoHeight - side) / 2, side, side, 0, 0, cv.width, cv.height);
+    } else {      // 全体を縮めて（商品のタックシールなど、少し離れていても読めるように）
+      const k = Math.min(1, 720 / Math.max(v.videoWidth, v.videoHeight));
+      cv.width = Math.round(v.videoWidth * k); cv.height = Math.round(v.videoHeight * k);
+      cx.drawImage(v, 0, 0, cv.width, cv.height);
+    }
     const d = cx.getImageData(0, 0, cv.width, cv.height);
     const q = jsQR(d.data, cv.width, cv.height, { inversionAttempts: "dontInvert" });
     if (q && q.data) onCode(q.data);
@@ -161,10 +187,10 @@ async function startCam() {
   try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch (e) {}
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; $("bCam").textContent = "カメラを開始"; $("camMsg").hidden = false; $("camMsg").textContent = "カメラは止まっています"; return; }
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: { ideal: 1920 }, height: { ideal: 1440 } }, audio: false });
     const v = $("video"); v.srcObject = stream; await v.play();
     $("camMsg").hidden = true; $("bCam").textContent = "カメラを止める";
-    if (!S) verdict("", "店戻しシートの右上のQRを映してください");
+    if (!S) verdict("", "店戻しシートの1ページ目のQRを映してください", "QRが画面いっぱい近くになるまで近づけてください。");
     tick();
   } catch (e) {
     stream = null;
@@ -173,9 +199,9 @@ async function startCam() {
 }
 $("bCam").addEventListener("click", startCam);
 $("bReset").addEventListener("click", () => {
-  if (S && S.ids.some(i => !S.got[i]) && !confirm("読み残しがあります。このシートを終えますか？")) return;
+  if (S && S.ids.some(i => !S.got[i]) && !confirm("読み残しがあります。この店舗を終えますか？")) return;
   S = null; try { localStorage.removeItem(KEY); } catch (e) {}
-  render(); verdict("", "次の店戻しシートの右上のQRを映してください");
+  render(); verdict("", "次の店舗の1ページ目のQRを映してください");
 });
 $("man").addEventListener("submit", ev => { ev.preventDefault(); const v = $("manIn").value; if (v.trim()) { takeItem(v); $("manIn").value = ""; } });
 document.addEventListener("visibilitychange", () => { if (document.hidden && stream) startCam(); });   // 画面を離れたらカメラを止める
